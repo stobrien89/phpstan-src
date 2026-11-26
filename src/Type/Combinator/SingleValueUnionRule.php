@@ -31,22 +31,47 @@ final class SingleValueUnionRule implements UnionRule
 
 	public function apply(array $types, array $normalizedGroups): array
 	{
-		/** @var array<string, list<int>> $byValue */
-		$byValue = [];
+		// ints and strings keyed by themselves, in two maps as '1' and 1 are
+		// different values, the other values by getValueKey()
+		/** @var array<int, list<int>> $byInt */
+		$byInt = [];
+		/** @var array<string, list<int>> $byString */
+		$byString = [];
+		/** @var array<string, list<int>> $byKey */
+		$byKey = [];
 		$hasSameValue = false;
 		foreach ($types as $i => $type) {
-			$key = self::getValueKey($type);
+			if ($type->isConstantScalarValue()->yes()) {
+				$values = $type->getConstantScalarValues();
+				if (count($values) !== 1) {
+					continue;
+				}
+				$value = $values[0];
+				if (is_int($value)) {
+					$hasSameValue = $hasSameValue || isset($byInt[$value]);
+					$byInt[$value][] = $i;
+					continue;
+				}
+				if (is_string($value)) {
+					$hasSameValue = $hasSameValue || isset($byString[$value]);
+					$byString[$value][] = $i;
+					continue;
+				}
+				$key = self::getValueKey($type);
+			} else {
+				$key = self::getEnumCaseKey($type);
+			}
 			if ($key === null) {
 				continue;
 			}
-			$hasSameValue = $hasSameValue || isset($byValue[$key]);
-			$byValue[$key][] = $i;
+			$hasSameValue = $hasSameValue || isset($byKey[$key]);
+			$byKey[$key][] = $i;
 		}
 		if (!$hasSameValue) {
 			return $types;
 		}
 
-		foreach ($byValue as $indices) {
+		foreach ([...array_values($byInt), ...array_values($byString), ...array_values($byKey)] as $indices) {
 			$count = count($indices);
 			for ($x = 1; $x < $count; $x++) {
 				$type = $types[$indices[$x]];
@@ -110,6 +135,11 @@ final class SingleValueUnionRule implements UnionRule
 			return is_float($value) ? serialize($value) : get_debug_type($value) . ':' . $value;
 		}
 
+		return self::getEnumCaseKey($type);
+	}
+
+	private static function getEnumCaseKey(Type $type): ?string
+	{
 		$enumCase = $type->getEnumCaseObject();
 		if ($enumCase === null || $type->isBoolean()->yes()) {
 			return null;
