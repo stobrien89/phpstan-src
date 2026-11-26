@@ -26,7 +26,7 @@ inline void declareClass(reg::Class &cls)
 /* the properties the class declares itself, in declaration order (a used trait's come from its registrar) */
 inline void declareProperties(reg::Class &cls)
 {
-	cls.property("resolveClosureTypeDepth", ZEND_ACC_PRIVATE | ZEND_ACC_STATIC, reg::PropertyKind::TypedLong, 0);
+	cls.property("resolveClosureTypeDepth", ZEND_ACC_PRIVATE | ZEND_ACC_STATIC, reg::PropertyKind::TypedEmptyArray, MAY_BE_ARRAY);
 	cls.property("cachedTypes", ZEND_ACC_PRIVATE, reg::PropertyKind::TypedEmptyArray, MAY_BE_ARRAY);
 	cls.property("nodeScopeResolver", ZEND_ACC_PRIVATE, reg::PropertyKind::Typed, 0, "PHPStan\\Analyser\\NodeScopeResolver");
 	cls.property("initializerExprTypeResolver", ZEND_ACC_PRIVATE, reg::PropertyKind::Typed, 0, "PHPStan\\Reflection\\InitializerExprTypeResolver");
@@ -90,12 +90,15 @@ inline constexpr char strings[] =
 	"deriveOnlyNeverExecutionEnds\0" /* 1069 */
 	"buildDeclaredParameters\0" /* 1098 */
 	"getDeclaredClosureType\0" /* 1122 */
-	"buildParametersAndAcceptors\0" /* 1145 */
-	"cachedClosureData\0" /* 1173 */
-	"createClosureTypeFromCache\0" /* 1191 */
-	"returnType\0" /* 1218 */
-	"usedVariables\0" /* 1229 */
-	"assembleClosureType"; /* 1243 */
+	"exprId\0" /* 1145 */
+	"leaveBodyWalk\0" /* 1152 */
+	"templateSuffix\0" /* 1166 */
+	"buildParametersAndAcceptors\0" /* 1181 */
+	"cachedClosureData\0" /* 1209 */
+	"createClosureTypeFromCache\0" /* 1227 */
+	"returnType\0" /* 1254 */
+	"usedVariables\0" /* 1265 */
+	"assembleClosureType"; /* 1279 */
 inline constexpr reg::PackedArg args[] = {
 	reg::packed(0, 0, 18), /* __construct $nodeScopeResolver */
 	reg::packed(53, 0, 81), /* __construct $initializerExprTypeResolver */
@@ -175,28 +178,31 @@ inline constexpr reg::PackedArg args[] = {
 	reg::packed(431, 0, 437), /* getDeclaredClosureType $scope */
 	reg::packed(348, 0, 353), /* getDeclaredClosureType $expr */
 	reg::packed(324, 0, 567), /* getDeclaredClosureType return */
+	reg::packed(1145, MAY_BE_LONG), /* leaveBodyWalk $exprId */
+	reg::packed(324, MAY_BE_VOID), /* leaveBodyWalk return */
 	reg::packed(431, 0, 437), /* buildParametersAndAcceptors $scope */
 	reg::packed(348, 0, 353), /* buildParametersAndAcceptors $expr */
 	reg::packed(482, MAY_BE_NULL, 490, false, false, 531), /* buildParametersAndAcceptors $storage */
 	reg::packed(536, MAY_BE_NULL, 549, false, false, 531), /* buildParametersAndAcceptors $passedToType */
 	reg::packed(736, MAY_BE_NULL, 549, false, false, 531), /* buildParametersAndAcceptors $nativePassedToType */
+	reg::packed(1166, MAY_BE_NULL | MAY_BE_STRING, reg::NoString, false, false, 531), /* buildParametersAndAcceptors $templateSuffix */
 	reg::packed(324, MAY_BE_ARRAY), /* buildParametersAndAcceptors return */
 	reg::packed(431, 0, 437), /* createClosureTypeFromCache $scope */
 	reg::packed(348, 0, 353), /* createClosureTypeFromCache $expr */
 	reg::packed(879, MAY_BE_ARRAY), /* createClosureTypeFromCache $parameters */
 	reg::packed(974, MAY_BE_BOOL), /* createClosureTypeFromCache $isVariadic */
-	reg::packed(1173, MAY_BE_ARRAY), /* createClosureTypeFromCache $cachedClosureData */
+	reg::packed(1209, MAY_BE_ARRAY), /* createClosureTypeFromCache $cachedClosureData */
 	reg::packed(994, MAY_BE_BOOL), /* createClosureTypeFromCache $contextFree */
 	reg::packed(324, 0, 567), /* createClosureTypeFromCache return */
 	reg::packed(431, 0, 437), /* assembleClosureType $scope */
 	reg::packed(348, 0, 353), /* assembleClosureType $expr */
 	reg::packed(879, MAY_BE_ARRAY), /* assembleClosureType $parameters */
 	reg::packed(974, MAY_BE_BOOL), /* assembleClosureType $isVariadic */
-	reg::packed(1218, 0, 549), /* assembleClosureType $returnType */
+	reg::packed(1254, 0, 549), /* assembleClosureType $returnType */
 	reg::packed(682, MAY_BE_ARRAY), /* assembleClosureType $throwPoints */
 	reg::packed(694, MAY_BE_ARRAY), /* assembleClosureType $impurePoints */
 	reg::packed(707, MAY_BE_ARRAY), /* assembleClosureType $invalidateExpressions */
-	reg::packed(1229, MAY_BE_ARRAY), /* assembleClosureType $usedVariables */
+	reg::packed(1265, MAY_BE_ARRAY), /* assembleClosureType $usedVariables */
 	reg::packed(985, MAY_BE_NULL | MAY_BE_STRING, reg::NoString, false, false, 531), /* assembleClosureType $cacheKey */
 	reg::packed(994, MAY_BE_BOOL, reg::NoString, false, false, 476), /* assembleClosureType $contextFree */
 	reg::packed(324, 0, 567), /* assembleClosureType return */
@@ -220,9 +226,10 @@ inline constexpr sigtab::Sig resolveArrowFunctionReturnType = { { 1038 /* resolv
 inline constexpr sigtab::Sig deriveOnlyNeverExecutionEnds = { { 1069 /* deriveOnlyNeverExecutionEnds */, 1, 70, 1, 71, ZEND_ACC_PRIVATE } };
 inline constexpr sigtab::Sig buildDeclaredParameters = { { 1098 /* buildDeclaredParameters */, 2, 72, 2, 74, ZEND_ACC_PRIVATE } };
 inline constexpr sigtab::Sig getDeclaredClosureType = { { 1122 /* getDeclaredClosureType */, 2, 75, 2, 77, ZEND_ACC_PUBLIC } };
-inline constexpr sigtab::Sig buildParametersAndAcceptors = { { 1145 /* buildParametersAndAcceptors */, 2, 78, 5, 83, ZEND_ACC_PRIVATE } };
-inline constexpr sigtab::Sig createClosureTypeFromCache = { { 1191 /* createClosureTypeFromCache */, 6, 84, 6, 90, ZEND_ACC_PRIVATE } };
-inline constexpr sigtab::Sig assembleClosureType = { { 1243 /* assembleClosureType */, 9, 91, 11, 102, ZEND_ACC_PRIVATE } };
+inline constexpr sigtab::Sig leaveBodyWalk = { { 1152 /* leaveBodyWalk */, 1, 78, 1, 79, ZEND_ACC_PRIVATE | ZEND_ACC_STATIC } };
+inline constexpr sigtab::Sig buildParametersAndAcceptors = { { 1181 /* buildParametersAndAcceptors */, 2, 80, 6, 86, ZEND_ACC_PRIVATE } };
+inline constexpr sigtab::Sig createClosureTypeFromCache = { { 1227 /* createClosureTypeFromCache */, 6, 87, 6, 93, ZEND_ACC_PRIVATE } };
+inline constexpr sigtab::Sig assembleClosureType = { { 1279 /* assembleClosureType */, 9, 94, 11, 105, ZEND_ACC_PRIVATE } };
 } // namespace sig
 
 } // namespace ptdecl::ClosureTypeResolver

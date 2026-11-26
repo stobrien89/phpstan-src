@@ -65,7 +65,15 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 
 	private const PHPSTAN_FREE_VARIABLE_ROOTS_ATTRIBUTE = 'phpstanFreeVariableRoots';
 
-	private static int $resolveClosureTypeDepth = 0;
+	/**
+	 * How many walks of one closure node may be in progress at once: a
+	 * self-by-ref closure asks its own type while its body is being walked.
+	 * Walks of other closures nested in the body do not count.
+	 */
+	private const BODY_WALK_REENTRY_LIMIT = 2;
+
+	/** @var array<int, int> in-progress body walks by spl_object_id() of the closure node */
+	private static array $resolveClosureTypeDepth = [];
 
 	/**
 	 * Per-context resolved closure types, keyed by the closure node. Node
@@ -134,7 +142,8 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 		?Type $passedToType = null,
 	): ClosureType
 	{
-		[$parameters, $isVariadic, $callableParameters, $nativeCallableParameters, $contextFree] = $this->buildParametersAndAcceptors($scope, $expr, $storage, $passedToType);
+		$templateSuffix = '@' . spl_object_id($expr);
+		[$parameters, $isVariadic, $callableParameters, $nativeCallableParameters, $contextFree] = $this->buildParametersAndAcceptors($scope, $expr, $storage, $passedToType, null, $shallow ? null : $templateSuffix);
 
 		// A shallow reflection is the closure/arrow function's signature without
 		// walking its body: parameters plus the DECLARED return type. Used at scope
@@ -155,9 +164,10 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 		$cachedTypes = $this->findCachedTypes($expr);
 		$cacheKey = $this->closureContextCacheKey($scope, $expr, $callableParameters, $parameters);
 		if (array_key_exists($cacheKey, $cachedTypes)) {
-			return $this->createClosureTypeFromCache($scope, $expr, $parameters, $isVariadic, $cachedTypes[$cacheKey], $contextFree);
+			return ClosureWalkTemplateTypes::restore($this->createClosureTypeFromCache($scope, $expr, $parameters, $isVariadic, $cachedTypes[$cacheKey], $contextFree), $templateSuffix);
 		}
-		if (self::$resolveClosureTypeDepth >= 2) {
+		$exprId = spl_object_id($expr);
+		if ((self::$resolveClosureTypeDepth[$exprId] ?? 0) >= self::BODY_WALK_REENTRY_LIMIT) {
 			return new ClosureType(
 				$parameters,
 				$scope->getFunctionType($expr->returnType, false, false),
@@ -174,7 +184,7 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 
 			$arrowFunctionImpurePoints = [];
 			$invalidateExpressions = [];
-			self::$resolveClosureTypeDepth++;
+			self::$resolveClosureTypeDepth[$exprId] = (self::$resolveClosureTypeDepth[$exprId] ?? 0) + 1;
 			$walkStorage = new ExpressionResultStorage();
 			$arrowScope->pushExpressionResultStorage($walkStorage);
 			try {
@@ -210,7 +220,7 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 				);
 			} finally {
 				$arrowScope->popExpressionResultStorage();
-				self::$resolveClosureTypeDepth--;
+				self::leaveBodyWalk($exprId);
 			}
 			$throwPoints = array_map(static fn ($throwPoint) => $throwPoint->toPublic(), $arrowFunctionExprResult->getThrowPoints());
 			$impurePoints = array_merge($arrowFunctionImpurePoints, $arrowFunctionExprResult->getImpurePoints());
@@ -219,10 +229,10 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 			// result rather than reading the still-unprocessed body expression
 			$returnType = $this->resolveArrowFunctionReturnType($scope, $arrowScope, $expr, false, $walkStorage);
 
-			return $this->assembleClosureType($scope, $expr, $parameters, $isVariadic, $returnType, $throwPoints, $impurePoints, $invalidateExpressions, [], $cacheKey, $contextFree);
+			return ClosureWalkTemplateTypes::restore($this->assembleClosureType($scope, $expr, $parameters, $isVariadic, $returnType, $throwPoints, $impurePoints, $invalidateExpressions, [], $cacheKey, $contextFree), $templateSuffix);
 		}
 
-		self::$resolveClosureTypeDepth++;
+		self::$resolveClosureTypeDepth[$exprId] = (self::$resolveClosureTypeDepth[$exprId] ?? 0) + 1;
 
 		$closureScope = $scope->enterAnonymousFunctionWithoutReflection($expr, $callableParameters, $nativeCallableParameters);
 		$closureReturnStatements = [];
@@ -273,13 +283,13 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 			}, StatementContext::createTopLevel())->toPublic();
 		} finally {
 			$closureScope->popExpressionResultStorage();
-			self::$resolveClosureTypeDepth--;
+			self::leaveBodyWalk($exprId);
 		}
 
 		$throwPoints = $closureStatementResult->getThrowPoints();
 		$impurePoints = array_merge($closureImpurePoints, $closureStatementResult->getImpurePoints());
 
-		return $this->buildClosureTypeFromClosureWalk(
+		return ClosureWalkTemplateTypes::restore($this->buildClosureTypeFromClosureWalk(
 			$scope,
 			$expr,
 			$parameters,
@@ -294,7 +304,7 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 			false,
 			$walkStorage,
 			$contextFree,
-		);
+		), $templateSuffix);
 	}
 
 	/**
@@ -793,6 +803,16 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 		);
 	}
 
+	private static function leaveBodyWalk(int $exprId): void
+	{
+		if (self::$resolveClosureTypeDepth[$exprId] === 1) {
+			unset(self::$resolveClosureTypeDepth[$exprId]);
+			return;
+		}
+
+		self::$resolveClosureTypeDepth[$exprId]--;
+	}
+
 	/**
 	 * Builds the closure/arrow function's declared parameters (independent of the
 	 * body walk) and the callable parameter acceptors derived from the call site.
@@ -800,6 +820,9 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 	 * The last element tells whether nothing types the closure where it is
 	 * written - its signature is then inferred from its usages (see
 	 * ClosureSignatureInference) and the parameters reflect that.
+	 *
+	 * A $templateSuffix renames the templates of the callable the closure is
+	 * passed to for a body walk (see ClosureWalkTemplateTypes).
 	 *
 	 * @return array{list<NativeParameterReflection>, bool, ParameterReflection[]|null, ParameterReflection[]|null, bool}
 	 */
@@ -809,6 +832,7 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 		?ExpressionResultStorage $storage = null,
 		?Type $passedToType = null,
 		?Type $nativePassedToType = null,
+		?string $templateSuffix = null,
 	): array
 	{
 		[$parameters, $isVariadic] = $this->buildDeclaredParameters($scope, $expr);
@@ -818,6 +842,12 @@ final class ClosureTypeResolver implements PerFileAnalysisResettable
 			if ($inParameter !== null) {
 				$passedToType = $inParameter->getType();
 				$nativePassedToType = $inParameter instanceof ExtendedParameterReflection ? $inParameter->getNativeType() : $inParameter->getType();
+			}
+		}
+		if ($templateSuffix !== null && $passedToType !== null) {
+			$passedToType = ClosureWalkTemplateTypes::rename($passedToType, $templateSuffix);
+			if ($nativePassedToType !== null) {
+				$nativePassedToType = ClosureWalkTemplateTypes::rename($nativePassedToType, $templateSuffix);
 			}
 		}
 		$parameterTypes = $this->contextualClosureParameterResolver->resolve($scope, $expr, $storage, $passedToType, $nativePassedToType);

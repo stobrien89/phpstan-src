@@ -7,7 +7,8 @@
  * cache lives in the twin's $cachedTypes slot with the twin's shape
  * (spl_object_id => ['expr' => ..., 'types' => [cacheKey => [...]]]) and is
  * updated in place. The private static $resolveClosureTypeDepth guard is a
- * C++ counter (the declared static stays for reflection parity).
+ * C++ list of the closure nodes being walked (the declared static stays for
+ * reflection parity).
  *
  * getClosureType(), buildClosureTypeForClosure(),
  * buildClosureTypeForArrowFunction() and getDeclaredClosureType() are exported
@@ -36,6 +37,9 @@ namespace sigs = ptdecl::ClosureTypeResolver::sig;
 
 #include "zend_smart_str.h"
 
+#include <algorithm>
+#include <vector>
+
 zend_class_entry *pt_ce_closure_type_resolver = nullptr;
 
 namespace {
@@ -57,8 +61,12 @@ zend_string *pt_ctr_impure_points = nullptr;
 zend_string *pt_ctr_invalidate_expressions = nullptr;
 zend_string *pt_ctr_used_variables = nullptr;
 
-/* the private static $resolveClosureTypeDepth */
-int pt_ctr_resolve_closure_type_depth = 0;
+/* the private static $resolveClosureTypeDepth: the object handle of each
+ * closure node per body walk in progress; a node's depth is its count */
+std::vector<uint32_t> pt_ctr_resolve_closure_type_depth;
+
+/* the private const BODY_WALK_REENTRY_LIMIT */
+constexpr zend_long pt_ctr_body_walk_reentry_limit = 2;
 
 /* {{{ the PHP collaborators (one site each; switch to their direct entries
  * once they are ported) */
@@ -66,6 +74,8 @@ int pt_ctr_resolve_closure_type_depth = 0;
 pt_method_site pt_ctr_simple_throw_point_explicit_site;
 pt_method_site pt_ctr_simple_throw_point_implicit_site;
 pt_method_site pt_ctr_stats_increment_site;
+pt_method_site pt_ctr_walk_template_types_rename_site;
+pt_method_site pt_ctr_walk_template_types_restore_site;
 
 /* $this->initializerExprTypeResolver->getType($expr, InitializerExprContext::fromScope($scope)) */
 zv::Val initializerExprType(zval *initializerExprTypeResolver, zval *expr, zval *scope)
@@ -85,6 +95,33 @@ zv::Val simpleThrowPointExplicit(zval *type, bool canContainAnyThrowable)
 zv::Val simpleThrowPointImplicit()
 {
 	return pt_call_static_cached(pt_ctr_simple_throw_point_implicit_site, PT_CLASS_SIMPLE_THROW_POINT, PT_LC("createimplicit"), 0, NULL);
+}
+
+/* ClosureWalkTemplateTypes::rename($type, $suffix) / ::restore($type, $suffix) */
+zv::Val walkTemplateTypesRename(zval *type, zend_string *suffix)
+{
+	zv::Args argv{type, suffix};
+	return pt_call_static_cached(pt_ctr_walk_template_types_rename_site, PT_CLASS_CLOSURE_WALK_TEMPLATE_TYPES, PT_LC("rename"), 2, argv);
+}
+
+zv::Val walkTemplateTypesRestore(zv::Val type, zend_string *suffix)
+{
+	if (UNEXPECTED(type.isUndef())) return type;
+	zv::Args argv{type.raw(), suffix};
+	return pt_call_static_cached(pt_ctr_walk_template_types_restore_site, PT_CLASS_CLOSURE_WALK_TEMPLATE_TYPES, PT_LC("restore"), 2, argv);
+}
+
+/* the body walks of expr in progress: self::$resolveClosureTypeDepth[spl_object_id($expr)] ?? 0 */
+zend_long bodyWalkDepth(zval *expr)
+{
+	return (zend_long) std::count(pt_ctr_resolve_closure_type_depth.begin(), pt_ctr_resolve_closure_type_depth.end(), Z_OBJ_HANDLE_P(expr));
+}
+
+/* Mirrors leaveBodyWalk(): drops the innermost walk of expr */
+void leaveBodyWalk(zval *expr)
+{
+	auto it = std::find(pt_ctr_resolve_closure_type_depth.rbegin(), pt_ctr_resolve_closure_type_depth.rend(), Z_OBJ_HANDLE_P(expr));
+	if (EXPECTED(it != pt_ctr_resolve_closure_type_depth.rend())) pt_ctr_resolve_closure_type_depth.erase(std::next(it).base());
 }
 
 /* TemplateArgumentStats::$enabled && TemplateArgumentStats::increment('closureTypeBodyWalks'); false = pending exception */
@@ -342,8 +379,9 @@ public:
 	/* Mirrors getClosureType() ($storage, $passedToType NULL for null) */
 	zv::Val getClosureType(zval *scope, zval *expr, bool shallow, zval *storage, zval *passedToType = NULL)
 	{
+		zv::Str templateSuffix = zv::Str::adopt(zend_strpprintf(0, "@%u", Z_OBJ_HANDLE_P(expr)));
 		Parameters p;
-		if (UNEXPECTED(!buildParametersAndAcceptors(scope, expr, storage, passedToType, NULL, p))) return zv::Val();
+		if (UNEXPECTED(!buildParametersAndAcceptors(scope, expr, storage, passedToType, NULL, p, shallow ? NULL : templateSuffix.get()))) return zv::Val();
 
 		// A shallow reflection is the closure/arrow function's signature without
 		// walking its body: parameters plus the DECLARED return type.
@@ -355,15 +393,15 @@ public:
 		zval *cached = zend_symtable_find(Z_ARRVAL_P(cachedTypes.raw()), cacheKey.get());
 		if (cached != NULL) {
 			ZVAL_DEREF(cached);
-			return createClosureTypeFromCache(scope, expr, p.parameters.raw(), p.isVariadic, cached, p.contextFree);
+			return walkTemplateTypesRestore(createClosureTypeFromCache(scope, expr, p.parameters.raw(), p.isVariadic, cached, p.contextFree), templateSuffix.get());
 		}
-		if (pt_ctr_resolve_closure_type_depth >= 2) return signatureClosureType(scope, expr, p.parameters.raw(), p.isVariadic);
+		if (bodyWalkDepth(expr) >= pt_ctr_body_walk_reentry_limit) return signatureClosureType(scope, expr, p.parameters.raw(), p.isVariadic);
 
 		if (UNEXPECTED(!countClosureTypeBodyWalk())) return zv::Val();
 		int isArrowFunction = ptclosure::instanceOf(expr, PT_CLASS_ARROW_FUNCTION);
 		if (UNEXPECTED(isArrowFunction < 0)) return zv::Val();
-		if (isArrowFunction) return walkArrowFunction(scope, expr, p, cacheKey.get());
-		return walkClosure(scope, expr, p, cacheKey.get());
+		if (isArrowFunction) return walkTemplateTypesRestore(walkArrowFunction(scope, expr, p, cacheKey.get()), templateSuffix.get());
+		return walkTemplateTypesRestore(walkClosure(scope, expr, p, cacheKey.get()), templateSuffix.get());
 	}
 
 	/* Mirrors buildClosureTypeForClosure() (the nullable ones NULL for null) */
@@ -1068,7 +1106,7 @@ private:
 	}
 
 	/* Mirrors buildParametersAndAcceptors() (the nullable ones NULL for null) */
-	[[nodiscard]] bool buildParametersAndAcceptors(zval *scope, zval *expr, zval *storage, zval *passedToType, zval *nativePassedToType, Parameters &p)
+	[[nodiscard]] bool buildParametersAndAcceptors(zval *scope, zval *expr, zval *storage, zval *passedToType, zval *nativePassedToType, Parameters &p, zend_string *templateSuffix = NULL)
 	{
 		if (UNEXPECTED(!buildDeclaredParameters(scope, expr, p.parameters, p.isVariadic))) return false;
 		zv::Val passedToTypeHold, nativePassedToTypeHold;
@@ -1097,6 +1135,17 @@ private:
 					passedToType = passedToTypeHold.raw();
 					nativePassedToType = nativePassedToTypeHold.raw();
 				}
+			}
+		}
+		zv::Val renamedPassedToType, renamedNativePassedToType;
+		if (templateSuffix != NULL && passedToType != NULL) {
+			renamedPassedToType = walkTemplateTypesRename(passedToType, templateSuffix);
+			if (UNEXPECTED(renamedPassedToType.isUndef())) return false;
+			passedToType = renamedPassedToType.raw();
+			if (nativePassedToType != NULL) {
+				renamedNativePassedToType = walkTemplateTypesRename(nativePassedToType, templateSuffix);
+				if (UNEXPECTED(renamedNativePassedToType.isUndef())) return false;
+				nativePassedToType = renamedNativePassedToType.raw();
 			}
 		}
 		zval *contextualResolver = OBJ_PROP_NUM(self, slots::contextualClosureParameterResolver);
@@ -1355,7 +1404,7 @@ private:
 
 		zv::Val arrowFunctionImpurePoints = ptsh::newArrayReference();
 		zv::Val invalidateExpressions = ptsh::newArrayReference();
-		pt_ctr_resolve_closure_type_depth++;
+		pt_ctr_resolve_closure_type_depth.push_back(Z_OBJ_HANDLE_P(expr));
 		zv::Val walkStorage = pt_expression_result_storage_new();
 		if (UNEXPECTED(walkStorage.isUndef())) return zv::Val();
 		if (UNEXPECTED(!pt_mutating_scope_push_expression_result_storage(Z_OBJ_P(arrowScope.raw()), walkStorage.raw()))) return zv::Val();
@@ -1376,7 +1425,7 @@ private:
 		}
 		pt_finally([&]() {
 			(void) pt_mutating_scope_pop_expression_result_storage(Z_OBJ_P(arrowScope.raw()));
-			pt_ctr_resolve_closure_type_depth--;
+			leaveBodyWalk(expr);
 		});
 		if (UNEXPECTED(exprResult.isUndef() || EG(exception) != NULL)) return zv::Val();
 
@@ -1402,7 +1451,7 @@ private:
 	/* the closure body walk of getClosureType() */
 	zv::Val walkClosure(zval *scope, zval *expr, Parameters &p, zend_string *cacheKey)
 	{
-		pt_ctr_resolve_closure_type_depth++;
+		pt_ctr_resolve_closure_type_depth.push_back(Z_OBJ_HANDLE_P(expr));
 
 		zval null;
 		ZVAL_NULL(&null);
@@ -1450,7 +1499,7 @@ private:
 		}
 		pt_finally([&]() {
 			(void) pt_mutating_scope_pop_expression_result_storage(Z_OBJ_P(closureScope.raw()));
-			pt_ctr_resolve_closure_type_depth--;
+			leaveBodyWalk(expr);
 		});
 		if (UNEXPECTED(closureStatementResult.isUndef() || EG(exception) != NULL)) return zv::Val();
 
@@ -1568,6 +1617,7 @@ PT_MINIT_REGISTRATION(pt_register_closure_type_resolver)
 	ptdecl::ClosureTypeResolver::declareClass(cls);
 	ptdecl::ClosureTypeResolver::declareProperties(cls);
 	cls.privateClassConstantString("PHPSTAN_FREE_VARIABLE_ROOTS_ATTRIBUTE", pt_ctr_free_variable_roots_attribute);
+	cls.privateClassConstantLong("BODY_WALK_REENTRY_LIMIT", pt_ctr_body_walk_reentry_limit);
 
 	/* the DI service's constructor: the generated arginfo names the twin's
 	 * parameter classes exactly */
